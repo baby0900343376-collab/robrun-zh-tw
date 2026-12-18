@@ -15,6 +15,7 @@ import sys
 import numpy as np
 import UnityPy
 from PIL import Image
+from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 
 BUNDLES = [
     'inbuild_assets_all.bundle',
@@ -40,6 +41,88 @@ def log(msg):
     print(msg, flush=True)
 
 
+# ---------------------------------------------------------------- 型別資訊
+# 遊戲 2026-12 起的 bundle 不再附型別資訊（typetree）。沒有的時候改用
+# data/typetrees.json 裡的欄位結構；讀取時 UnityPy 會核對位元組數，結構不符就會報錯。
+class TypeTrees:
+    def __init__(self, data_dir):
+        self.classes, self.refs = {}, []
+        path = os.path.join(data_dir, 'typetrees.json')
+        if not os.path.isfile(path):
+            return
+        d = json.load(open(path, encoding='utf-8'))
+        for h, c in d.get('classes', {}).items():
+            self.classes[h] = (c['class'], self._node(c['nodes']))
+        for key, nodes in d.get('ref_types', {}).items():
+            asm, ns, cls = key.split('|')
+            self.refs.append(_RefType(cls, ns, asm, self._node(nodes)))
+
+    @staticmethod
+    def _node(rows):
+        return TypeTreeNode.from_list([
+            TypeTreeNode(lv, typ, name, size, ver, m_MetaFlag=flag) for lv, typ, name, size, ver, flag in rows])
+
+    def node_for(self, obj):
+        """回傳 (節點, 類別名稱)；物件本身有型別資訊時節點為 None。找不到結構時回傳 (False, None)。"""
+        st = obj.serialized_type
+        if st is not None and st.node is not None:
+            return None, None
+        h = st.script_id.hex() if st is not None and st.script_id else ''
+        if h in self.classes:
+            cls, node = self.classes[h]
+            return node, cls
+        return False, None
+
+    def read(self, obj):
+        node, _ = self.node_for(obj)
+        if node is False:
+            return None
+        try:
+            return obj.read_typetree(node) if node is not None else obj.read_typetree()
+        except Exception as e:
+            if node is not None:
+                raise PatchError(f'遊戲資料結構和中文化記錄的不一樣（{e}），需要更新中文化的 typetrees.json')
+            raise
+
+    def save(self, obj, tt):
+        node, _ = self.node_for(obj)
+        if node:
+            obj.save_typetree(tt, node)
+        else:
+            obj.save_typetree(tt)
+
+    def attach_ref_types(self, env):
+        """把參照型別（SerializeReference）的結構暫時掛到沒有型別資訊的檔案上；回傳還原用的清單。"""
+        restore = []
+        for sf in _serialized_files(env):
+            if sf._enable_type_tree or not sf.ref_types:
+                continue
+            restore.append((sf, sf.ref_types))
+            sf.ref_types = list(self.refs)
+        return restore
+
+    @staticmethod
+    def detach_ref_types(restore):
+        for sf, refs in restore:
+            sf.ref_types = refs
+
+
+class _RefType:
+    def __init__(self, cls, ns, asm, node):
+        self.m_ClassName, self.m_NameSpace, self.m_AssemblyName, self.node = cls, ns, asm, node
+
+    @property
+    def nodes(self):
+        return self.node
+
+
+def _serialized_files(env):
+    for f in env.files.values():
+        for sf in getattr(f, 'files', {}).values():
+            if hasattr(sf, 'ref_types'):
+                yield sf
+
+
 def save_bundle(env, path):
     data = env.file.save(packer='lz4')
     tmp = path + '.tmp'
@@ -49,7 +132,7 @@ def save_bundle(env, path):
 
 
 # ---------------------------------------------------------------- 字串表
-def patch_string_tables(env, data, report, name):
+def patch_string_tables(env, data, report, name, types):
     target = data['target_locale_code']
     lang_names = {int(k): v for k, v in data['language_name_entries'].items()}
     tables = {base: {int(k): v for k, v in t.items()} for base, t in data['tables'].items()}
@@ -57,8 +140,8 @@ def patch_string_tables(env, data, report, name):
     for obj in env.objects:
         if obj.type.name != 'MonoBehaviour':
             continue
-        tt = obj.read_typetree()
-        if 'm_TableData' not in tt or 'm_LocaleId' not in tt:
+        tt = types.read(obj)
+        if tt is None or 'm_TableData' not in tt or 'm_LocaleId' not in tt:
             continue
         code = tt['m_LocaleId'].get('m_Code', '')
         base = tt['m_Name'].rsplit('_', 1)[0]
@@ -90,24 +173,24 @@ def patch_string_tables(env, data, report, name):
                 e['m_Localized'] = v
                 n += 1
         if n:
-            obj.save_typetree(tt)
+            types.save(obj, tt)
             changed += n
     return changed
 
 
-def patch_locales(env, data):
+def patch_locales(env, data, types):
     target = data['target_locale_code']
     hit = 0
     for obj in env.objects:
         if obj.type.name != 'MonoBehaviour':
             continue
-        tt = obj.read_typetree()
-        if 'm_LocaleName' not in tt:
+        tt = types.read(obj)
+        if tt is None or 'm_LocaleName' not in tt:
             continue
         if tt.get('m_Identifier', {}).get('m_Code') == target:
             tt['m_Name'] = data['locale_name']
             tt['m_LocaleName'] = data['locale_name']
-            obj.save_typetree(tt)
+            types.save(obj, tt)
             hit += 1
     if hit != 1:
         raise PatchError(f'找不到語言代碼 {target} 的 Locale（找到 {hit} 個）')
@@ -127,7 +210,7 @@ def read_alpha_unity(tex_obj):
     return a[::-1].copy()
 
 
-def patch_fonts(env, data_dir, report):
+def patch_fonts(env, data_dir, report, types):
     objs = {o.path_id: o for o in env.objects}
     fonts = {}
     for obj in env.objects:
@@ -142,7 +225,9 @@ def patch_fonts(env, data_dir, report):
         if fname not in fonts:
             raise PatchError(f'遊戲資源裡找不到字型 {fname}，遊戲版本可能已經改變')
         fobj = fonts[fname]
-        ft = fobj.read_typetree()
+        ft = types.read(fobj)
+        if ft is None:
+            raise PatchError(f'{fname} 沒有型別資訊，中文化的 typetrees.json 也沒有它的結構，遊戲版本可能已經改變')
         meta = json.load(open(os.path.join(data_dir, 'glyphs', fname + '.json'), encoding='utf-8'))
         strip = np.array(Image.open(os.path.join(data_dir, 'glyphs', fname + '.png')).convert('L'))[::-1]
         P = meta['padding']
@@ -191,7 +276,7 @@ def patch_fonts(env, data_dir, report):
         ft['m_FreeGlyphRects'] = []
         ft['m_AtlasWidth'] = W
         ft['m_AtlasHeight'] = H
-        fobj.save_typetree(ft)
+        types.save(fobj, ft)
 
         tt = tobj.read_typetree()
         tt['m_Width'], tt['m_Height'] = W, H
@@ -217,6 +302,7 @@ def main():
     data = json.load(open(os.path.join(a.data, 'zh-TW.json'), encoding='utf-8'))
     os.makedirs(a.out, exist_ok=True)
     report = {'tables': {}, 'fonts': {}, 'warnings': [], 'files': {}}
+    types = TypeTrees(a.data)
     try:
         for name in BUNDLES:
             src = os.path.join(a.game_dir, name)
@@ -224,12 +310,16 @@ def main():
                 raise PatchError(f'找不到原版檔案：{name}')
             log(f'  · 處理 {name}')
             env = UnityPy.load(src)
-            if name == INBUILD:
-                patch_fonts(env, a.data, report)
-            elif name == LOCALES:
-                patch_locales(env, data)
-            else:
-                patch_string_tables(env, data, report, name)
+            restore = types.attach_ref_types(env)
+            try:
+                if name == INBUILD:
+                    patch_fonts(env, a.data, report, types)
+                elif name == LOCALES:
+                    patch_locales(env, data, types)
+                else:
+                    patch_string_tables(env, data, report, name, types)
+            finally:
+                types.detach_ref_types(restore)
             dst = os.path.join(a.out, name)
             save_bundle(env, dst)
             report['files'][name] = os.path.getsize(dst)

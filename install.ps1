@@ -5,7 +5,9 @@
   2. 準備專用的 Python（只在第一次）
   3. 用你電腦上的遊戲原版檔案，產生繁體中文化的資源檔
   4. 以新檔名 *_zht.bundle 放進遊戲資料夾（不修改任何原版檔案）
-  5. 改寫使用者資料夾裡的 Addressables 快取 catalog，讓遊戲改讀新檔
+  5. 讓遊戲改讀新檔：
+     · 2026-12 起的遊戲：備份 aa\catalog.bin，再把裡面的檔名換成 *_zht.bundle
+     · 更早的遊戲：改寫使用者資料夾裡的 Addressables 快取 catalog
   6. 檢查結果
 
   參數：
@@ -109,14 +111,31 @@ foreach ($f in $paths.Catalog) { if (-not [System.IO.File]::Exists($f)) { Stop-W
 foreach ($b in $Script:Bundles) {
     if (-not [System.IO.File]::Exists([System.IO.Path]::Combine($paths.Win, $b))) { Stop-WithError "找不到遊戲原版檔案 $b。遊戲版本可能不相容。" }
 }
-$catalogName = Get-CatalogName $paths
-if (-not $catalogName) { Stop-WithError '找不到遊戲的 catalog 設定。遊戲版本可能不相容。' }
-if (-not [System.IO.File]::Exists([System.IO.Path]::Combine($paths.Win, "$catalogName.hash"))) { Stop-WithError "找不到 $catalogName.hash" }
-Show-Ok "遊戲檔案齊全（catalog：$catalogName）"
+$mode = Get-CatalogMode $paths
+if (-not $mode) { Stop-WithError '找不到遊戲的 catalog 設定。遊戲版本可能不相容。' }
+$catalogName = $mode.Name
+$direct = ($mode.Mode -eq 'direct')
+if ($direct) {
+    # 新版遊戲直接讀 aa\catalog.bin：先確認拿得到原版內容，而且 8 個檔名都找得到
+    $origCatalog = Get-OriginalCatalogBytes $paths
+    if ($null -eq $origCatalog) {
+        Stop-WithError ('catalog.bin 已經被改過，但找不到可用的備份。請在 Steam 對遊戲按右鍵 → 內容 → 已安裝的檔案 → ' +
+                        '驗證遊戲檔案的完整性，完成後再執行一次「一鍵安裝.bat」。')
+    }
+    $probe = [byte[]]$origCatalog.Clone()
+    $probeHits = 0
+    foreach ($b in $Script:Bundles) { $probeHits += Set-BytesReplaced $probe $b (Get-ModName $b) }
+    if ($probeHits -lt $Script:Bundles.Count) { Stop-WithError "catalog 裡只找到 $probeHits 個檔名，遊戲版本可能不相容。" }
+    Show-Ok '遊戲檔案齊全（catalog：aa\catalog.bin，新版載入方式）'
+} else {
+    Show-Ok "遊戲檔案齊全（catalog：$catalogName）"
+}
 
-# 記下原版檔案的大小和時間，最後確認沒被改到
+# 記下原版檔案的大小和時間，最後確認沒被改到（新版遊戲的 catalog.bin 會被替換，另外核對）
 $fingerprint = @{}
-foreach ($f in @($paths.Catalog) + ($Script:Bundles | ForEach-Object { [System.IO.Path]::Combine($paths.Win, $_) })) {
+$watch = @($Script:Bundles | ForEach-Object { [System.IO.Path]::Combine($paths.Win, $_) })
+if (-not $direct) { $watch = @($paths.Catalog) + $watch }
+foreach ($f in $watch) {
     $i = Get-Item -LiteralPath $f
     $fingerprint[$f] = "$($i.Length)|$($i.LastWriteTimeUtc.Ticks)"
 }
@@ -157,9 +176,16 @@ foreach ($b in $Script:Bundles) {
 Show-Ok "已放入 $($Script:Bundles.Count) 個 *_zht.bundle"
 
 Show-Title '5/6 讓遊戲讀取中文化檔案'
-$hits = Write-CacheCatalog $paths $catalogName $true
-if ($hits -lt $Script:Bundles.Count) { Stop-WithError "catalog 裡只找到 $hits 個檔名，遊戲版本可能不相容。請執行「解除安裝.bat」還原。" }
-Show-Ok "快取 catalog 已更新（$hits 處）"
+if ($direct) {
+    try { $hits = Write-DirectCatalog $paths $origCatalog }
+    catch { Stop-WithError "改寫 catalog.bin 失敗：$($_.Exception.Message)。請執行「解除安裝.bat」還原。" }
+    if ($hits -lt $Script:Bundles.Count) { Stop-WithError "catalog 裡只找到 $hits 個檔名，遊戲版本可能不相容。catalog.bin 沒有被修改。" }
+    Show-Ok "catalog.bin 已指向中文化檔案（$hits 處；原版已備份到 $Script:BackupDir）"
+} else {
+    $hits = Write-CacheCatalog $paths $catalogName $true
+    if ($hits -lt $Script:Bundles.Count) { Stop-WithError "catalog 裡只找到 $hits 個檔名，遊戲版本可能不相容。請執行「解除安裝.bat」還原。" }
+    Show-Ok "快取 catalog 已更新（$hits 處）"
+}
 
 Show-Title '6/6 檢查'
 foreach ($b in $Script:Bundles) {
@@ -167,21 +193,27 @@ foreach ($b in $Script:Bundles) {
     if (-not (Test-Path -LiteralPath $f)) { Show-Err "找不到 $(Get-ModName $b)"; continue }
     if ((Get-FileSha256 $f) -ne $built[$b]) { Show-Err "$(Get-ModName $b) 內容不符" }
 }
-$cacheBin = [System.IO.File]::ReadAllBytes([System.IO.Path]::Combine($paths.CacheDir, "$catalogName.bin"))
-$cacheText = [System.Text.Encoding]::GetEncoding(28591).GetString($cacheBin)
+if ($direct) { $catFile = $paths.Catalog } else { $catFile = [System.IO.Path]::Combine($paths.CacheDir, "$catalogName.bin") }
+$cacheText = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($catFile))
 foreach ($b in $Script:Bundles) {
-    if ($cacheText.IndexOf((Get-ModName $b), [System.StringComparison]::Ordinal) -lt 0) { Show-Err "快取 catalog 沒有指向 $(Get-ModName $b)" }
+    if ($cacheText.IndexOf((Get-ModName $b), [System.StringComparison]::Ordinal) -lt 0) { Show-Err "catalog 沒有指向 $(Get-ModName $b)" }
+}
+if ($direct) {
+    $bak = Join-Path $Script:BackupDir 'catalog.bin'
+    if (-not [System.IO.File]::Exists($bak) -or (Get-FileSha256 $bak) -ne (Get-BytesSha256 $origCatalog)) { Show-Err "原版 catalog.bin 的備份不完整：$bak" }
 }
 foreach ($f in $fingerprint.Keys) {
     $i = Get-Item -LiteralPath $f
     if ("$($i.Length)|$($i.LastWriteTimeUtc.Ticks)" -ne $fingerprint[$f]) { Show-Err "原版檔案被改動了：$f" }
 }
 if ($Script:Errors -gt 0) { Stop-WithError "檢查發現 $($Script:Errors) 個問題。請執行「解除安裝.bat」還原，再重新安裝一次。" }
-Show-Ok '中文化檔案就位，原版檔案沒有被修改'
+if ($direct) { Show-Ok '中文化檔案就位；原版 bundle 沒有被修改，catalog.bin 原版已備份' }
+else { Show-Ok '中文化檔案就位，原版檔案沒有被修改' }
 
 Write-Host ''
 Write-Host '  安裝完成！' -ForegroundColor Green
 Write-Host '  進遊戲後：設定 → 其它 → 語言 → 選「繁體中文」→ 確定' -ForegroundColor White
 Write-Host '  （「繁體中文」使用的是原本「俄語」的位置）' -ForegroundColor DarkGray
+if ($direct) { Write-Host '  遊戲更新或在 Steam 驗證檔案後，中文化會失效，重新執行「一鍵安裝.bat」即可。' -ForegroundColor DarkGray }
 Write-Log 'install finished'
 exit 0

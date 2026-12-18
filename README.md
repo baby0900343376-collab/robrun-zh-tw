@@ -35,8 +35,13 @@
    - **字串表**：把「俄語」那一欄的文字換成 `data/zh-TW.json` 的翻譯（依字串 ID 對應）；
    - **語言名稱**：選單裡的那一欄改顯示「繁體中文」；
    - **字型**：在 `TT_Bluescreens SDF` 與 `RobotoBoldCondensed` 的字型貼圖上方接上 `data/glyphs/` 的繁體字形（SDF 格式），並登錄到字元表。
-3. 產生的檔案以 `*_zht.bundle` 新檔名放進遊戲資料夾，**原版檔案一個位元組都不改**；再改寫使用者資料夾裡的 Addressables 快取 catalog，讓遊戲改讀新檔名。
-4. 安裝完逐項核對；解除安裝會刪掉 `*_zht.bundle` 並從原版重建快取 catalog。
+   - 2026-12 起的遊戲（Unity 6000.3.29）打包時拿掉了 bundle 的型別資訊（typetree），產生器改用 `data/typetrees.json` 記錄的欄位結構讀寫；讀取時會核對位元組數，結構對不上就停止，不會產生壞檔。
+3. 產生的檔案以 `*_zht.bundle` 新檔名放進遊戲資料夾，**原版 bundle 一個位元組都不改**。接著讓遊戲改讀新檔名：
+   - **2026-12 起的遊戲**：`settings.json` 只列出 `aa/catalog.bin`、不再使用快取，所以先把原版 `catalog.bin` 備份到 `%LOCALAPPDATA%\ROBRUN_zhTW\backup`，再把裡面的 8 個檔名換成 `*_zht.bundle`（等長替換）。
+   - **更早的遊戲**：改寫使用者資料夾裡的 Addressables 快取 catalog。
+4. 安裝完逐項核對；解除安裝會先還原 catalog（從備份或從原版重建快取），成功後才刪掉 `*_zht.bundle`。
+
+遊戲更新或在 Steam 驗證檔案時，Steam 會換回原版 `catalog.bin`，中文化就自動關閉；重新執行 `一鍵安裝.bat` 即可。
 
 遊戲更新後如果出現新的文字，產生器會保留原文並在安裝訊息裡顯示「還沒有翻譯」的條數。
 
@@ -50,7 +55,9 @@
 | `patcher/requirements.txt` | 產生器的相依套件 |
 | `data/zh-TW.json` | 翻譯文字（從遊戲英文原文直接翻譯），依字串表名稱與字串 ID 對應 |
 | `data/glyphs/` | 預先產生的繁體字形（Noto Sans CJK TC，SDF）與授權 |
+| `data/typetrees.json` | TMP 字型、Locale、字串表的欄位結構（遊戲 bundle 不附型別資訊時使用；只有結構，不含遊戲內容） |
 | `tools/build_glyphs.py` | （開發用）重新產生字形資料 |
+| `tools/dump_typetrees.py` | （開發用）從含型別資訊的 bundle 重新匯出 `data/typetrees.json` |
 
 ## 參與翻譯
 

@@ -18,6 +18,8 @@ $Script:ModSuffix  = '_zht.bundle'
 
 $Script:WorkDir = Join-Path $env:LOCALAPPDATA 'ROBRUN_zhTW'
 $Script:LogFile = Join-Path $Script:WorkDir 'log.txt'
+$Script:BackupDir = Join-Path $Script:WorkDir 'backup'
+$Script:StateFile = Join-Path $Script:WorkDir 'catalog_state.json'
 $Script:Errors  = 0
 
 function Write-Log([string]$Text) {
@@ -162,6 +164,98 @@ function Write-CacheCatalog($Paths, [string]$CatalogName, [bool]$UseMod) {
 
 function Get-FileSha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Get-BytesSha256([byte[]]$Data) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [System.BitConverter]::ToString($sha.ComputeHash($Data)).Replace('-', '') } finally { $sha.Dispose() }
+}
+
+function Test-HasModNames([byte[]]$Data) {
+    [System.Text.Encoding]::GetEncoding(28591).GetString($Data).Contains($Script:ModSuffix)
+}
+
+# ------------------------------------------------------------------ catalog 載入方式
+# 'cache'  ：舊版遊戲（2026-11 以前）。catalog 從使用者資料夾的快取讀，改寫快取即可。
+# 'direct' ：2026-12 起。settings.json 只列 {RuntimePath}/catalog.bin、沒有遠端 hash，
+#            遊戲每次都直接讀 aa\catalog.bin，不再看快取，所以要改這個檔（先備份）。
+function Get-CatalogMode($Paths) {
+    $name = Get-CatalogName $Paths
+    if ($name -and [System.IO.File]::Exists([System.IO.Path]::Combine($Paths.Win, "$name.hash"))) {
+        return [pscustomobject]@{ Mode = 'cache'; Name = $name }
+    }
+    if ([System.IO.File]::Exists($Paths.Settings)) {
+        try {
+            $json = [System.IO.File]::ReadAllText($Paths.Settings) | ConvertFrom-Json
+            foreach ($loc in $json.m_CatalogLocations) {
+                $file = ($loc.m_InternalId -split '[\\/]')[-1]
+                if (($loc.m_Keys -contains 'AddressablesMainContentCatalog') -and $file -eq 'catalog.bin') {
+                    return [pscustomobject]@{ Mode = 'direct'; Name = 'catalog' }
+                }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Read-CatalogState {
+    if (-not [System.IO.File]::Exists($Script:StateFile)) { return $null }
+    try { return [System.IO.File]::ReadAllText($Script:StateFile) | ConvertFrom-Json } catch { return $null }
+}
+
+# 回傳原版 catalog.bin 的內容。目前的檔案已經是中文化版時改用備份；兩者都不可靠時回傳 $null。
+function Get-OriginalCatalogBytes($Paths) {
+    $cur = [System.IO.File]::ReadAllBytes($Paths.Catalog)
+    if (-not (Test-HasModNames $cur)) { return ,$cur }
+    $state = Read-CatalogState
+    $bak = Join-Path $Script:BackupDir 'catalog.bin'
+    if ($state -and [System.IO.File]::Exists($bak)) {
+        $b = [System.IO.File]::ReadAllBytes($bak)
+        if (((Get-BytesSha256 $b) -eq $state.Original) -and -not (Test-HasModNames $b)) { return ,$b }
+    }
+    return $null
+}
+
+# 先把原版寫進備份，再把 aa\catalog.bin 換成指向 *_zht.bundle 的版本；回傳替換次數
+function Write-DirectCatalog($Paths, [byte[]]$Original) {
+    if (-not [System.IO.Directory]::Exists($Script:BackupDir)) { [System.IO.Directory]::CreateDirectory($Script:BackupDir) | Out-Null }
+    $origHash = Get-BytesSha256 $Original
+    $bak = Join-Path $Script:BackupDir 'catalog.bin'
+    if (-not ([System.IO.File]::Exists($bak) -and (Get-FileSha256 $bak) -eq $origHash)) {
+        [System.IO.File]::WriteAllBytes("$bak.tmp", $Original)
+        if ((Get-FileSha256 "$bak.tmp") -ne $origHash) { throw '備份 catalog.bin 失敗' }
+        Move-Item -LiteralPath "$bak.tmp" -Destination $bak -Force
+    }
+    $mod = [byte[]]$Original.Clone()
+    $hits = 0
+    foreach ($b in $Script:Bundles) { $hits += Set-BytesReplaced $mod $b (Get-ModName $b) }
+    if ($hits -lt $Script:Bundles.Count) { return $hits }
+    $state = [pscustomobject]@{ Original = $origHash; Modded = (Get-BytesSha256 $mod); Catalog = $Paths.Catalog; Time = (Get-Date).ToString('s') }
+    [System.IO.File]::WriteAllText($Script:StateFile, ($state | ConvertTo-Json), [System.Text.Encoding]::UTF8)
+    $tmp = "$($Paths.Catalog).zht_tmp"
+    [System.IO.File]::WriteAllBytes($tmp, $mod)
+    Move-Item -LiteralPath $tmp -Destination $Paths.Catalog -Force
+    return $hits
+}
+
+# 把 aa\catalog.bin 還原成原版。回傳 'clean'（本來就是原版）、'restored' 或 'nobackup'
+function Restore-DirectCatalog($Paths) {
+    if (-not [System.IO.File]::Exists($Paths.Catalog)) { return 'clean' }
+    $cur = [System.IO.File]::ReadAllBytes($Paths.Catalog)
+    if (-not (Test-HasModNames $cur)) { return 'clean' }
+    $orig = Get-OriginalCatalogBytes $Paths
+    if ($null -eq $orig) { return 'nobackup' }
+    $tmp = "$($Paths.Catalog).zht_tmp"
+    [System.IO.File]::WriteAllBytes($tmp, $orig)
+    Move-Item -LiteralPath $tmp -Destination $Paths.Catalog -Force
+    if ((Get-FileSha256 $Paths.Catalog) -ne (Get-BytesSha256 $orig)) { throw '還原 catalog.bin 後內容不符' }
+    return 'restored'
+}
+
+function Remove-CatalogBackup {
+    foreach ($p in $Script:BackupDir, $Script:StateFile) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Assert-GameNotRunning([switch]$Skip) {
